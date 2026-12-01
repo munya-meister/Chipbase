@@ -68,6 +68,7 @@ export async function registerIsolatedDatabaseProvisioning(
     provider text NOT NULL DEFAULT 'neon',
     provider_project_id text UNIQUE,
     provider_branch_id text,
+    operation_ids text[] NOT NULL DEFAULT ARRAY[]::text[],
     database_name text NOT NULL,
     role_name text NOT NULL,
     status text NOT NULL DEFAULT 'not_provisioned'
@@ -85,6 +86,8 @@ export async function registerIsolatedDatabaseProvisioning(
       OR status <> 'ready'
     )
   )`);
+
+  await pool.query('ALTER TABLE project_isolated_databases ADD COLUMN IF NOT EXISTS operation_ids text[] NOT NULL DEFAULT ARRAY[]::text[]');
 
   const ownedProject = async (projectId: string, cookie?: string) => {
     const user = await getUser(cookie);
@@ -178,10 +181,42 @@ export async function registerIsolatedDatabaseProvisioning(
         providerProjectId = created.project?.id;
         branchId = created.branch?.id || created.project?.default_branch_id || null;
         if (!providerProjectId) throw new Error('Neon response did not include a project ID');
+        const operationIds = Array.isArray(created.operations)
+          ? created.operations.map((operation: any) => operation.id).filter((id: unknown): id is string => typeof id === 'string')
+          : [];
         await pool.query(
-          `UPDATE project_isolated_databases SET provider_project_id=$2,provider_branch_id=$3,updated_at=now()
-           WHERE project_id=$1`,
-          [request.params.id, providerProjectId, branchId]
+          `UPDATE project_isolated_databases SET provider_project_id=$2,provider_branch_id=$3,
+            operation_ids=$4,updated_at=now() WHERE project_id=$1`,
+          [request.params.id, providerProjectId, branchId, operationIds]
+        );
+      }
+
+      const operationIds: string[] = Array.isArray(row.operation_ids) ? row.operation_ids : [];
+      if (operationIds.length) {
+        const deadline = Date.now() + 15000;
+        let allFinished = false;
+        while (Date.now() < deadline) {
+          const states = await Promise.all(operationIds.map(async (operationId) => {
+            const result = await neonRequest('/projects/' + encodeURIComponent(providerProjectId!) +
+              '/operations/' + encodeURIComponent(operationId));
+            return result.operation?.status as string | undefined;
+          }));
+          if (states.some((status) => status === 'failed' || status === 'error' || status === 'cancelled')) {
+            throw new Error('Neon project provisioning operation failed');
+          }
+          allFinished = states.every((status) => status === 'finished' || status === 'skipped');
+          if (allFinished) break;
+          await new Promise((resolve) => setTimeout(resolve, 1000));
+        }
+        if (!allFinished) {
+          return reply.code(202).send({
+            database: { status: 'provisioning', provider: 'neon', provider_project_id: providerProjectId },
+            message: 'Neon is still preparing the isolated database. Check status and retry shortly.'
+          });
+        }
+        await pool.query(
+          'UPDATE project_isolated_databases SET operation_ids=ARRAY[]::text[],updated_at=now() WHERE project_id=$1',
+          [request.params.id]
         );
       }
 
