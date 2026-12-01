@@ -233,9 +233,9 @@ export async function registerProjectProvisioning(server: FastifyInstance, pool:
       if(!db)return reply.code(404).send({error:'Provisioned project not found'});
       const name=request.params.table;
       if(!identifier(name))return reply.code(400).send({error:'Invalid table name'});
-      const exists=await target.pool.query(`SELECT 1 FROM information_schema.tables WHERE table_schema=$1 AND table_name=$2 AND table_type='BASE TABLE'`,[target.schema,name]);
+      const exists=await db.pool.query(`SELECT 1 FROM information_schema.tables WHERE table_schema=$1 AND table_name=$2 AND table_type='BASE TABLE'`,[db.schema,name]);
       if(!exists.rowCount)return reply.code(404).send({error:'Table not found'});
-      const result=await target.pool.query('SELECT * FROM '+quoted(target.schema)+'.'+quoted(name)+' LIMIT 100');
+      const result=await db.pool.query('SELECT * FROM '+quoted(db.schema)+'.'+quoted(name)+' LIMIT 100');
       return {rows:result.rows,limit:100};
     }catch{return reply.code(503).send({error:'Unable to retrieve rows'});}
   });
