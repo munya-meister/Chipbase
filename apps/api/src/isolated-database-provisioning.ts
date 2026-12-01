@@ -158,9 +158,17 @@ export async function registerIsolatedDatabaseProvisioning(
 
       if (!providerProjectId) {
         const safeSlug = String(project.slug).replace(/[^a-z0-9-]/gi, '-').slice(0, 35);
-        const created = await neonRequest('/projects', 'POST', {
+        const neonProjectName = 'chipbase-' + safeSlug + '-' + request.params.id.slice(0, 8);
+        // Reconcile by deterministic name before POST: project creation is non-idempotent,
+        // and a network interruption can happen after Neon creates the project but before
+        // Chipbase persists the returned ID.
+        const existing = await neonRequest('/projects?' + new URLSearchParams({
+          org_id: orgId, search: neonProjectName, limit: '100'
+        }).toString());
+        const matched = (existing.projects || []).find((item: any) => item.name === neonProjectName);
+        const created = matched ? { project: matched } : await neonRequest('/projects', 'POST', {
           project: {
-            name: 'chipbase-' + safeSlug + '-' + request.params.id.slice(0, 8),
+            name: neonProjectName,
             org_id: orgId,
             region_id: process.env.NEON_REGION_ID || 'aws-us-east-2',
             pg_version: 17,
