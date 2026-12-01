@@ -1,4 +1,4 @@
-import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
+import { createCipheriv, randomBytes } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
 
@@ -124,10 +124,10 @@ export async function registerIsolatedDatabaseProvisioning(
     try {
       // The row is claimed before calling the provider. Concurrent requests cannot
       // create multiple Neon projects for the same Chipbase project.
-      await pool.query(
+      const claim = await pool.query(
         `INSERT INTO project_isolated_databases(project_id,database_name,role_name,status)
          VALUES($1,'chipbase','chipbase_owner','provisioning')
-         ON CONFLICT(project_id) DO NOTHING`,
+         ON CONFLICT(project_id) DO NOTHING RETURNING project_id`,
         [request.params.id]
       );
       const current = await pool.query(
@@ -139,9 +139,8 @@ export async function registerIsolatedDatabaseProvisioning(
       if (row.status === 'ready') {
         return { database: { status: 'ready', provider: 'neon', provider_project_id: row.provider_project_id } };
       }
-      if (row.status === 'provisioning' && row.updated_at &&
-          Date.now() - new Date(row.updated_at).getTime() < 60000 &&
-          !row.provider_project_id && row.created_at !== row.updated_at) {
+      if (claim.rowCount === 0 && row.status === 'provisioning' && row.updated_at &&
+          Date.now() - new Date(row.updated_at).getTime() < 60000 && !row.provider_project_id) {
         return reply.code(202).send({ database: { status: 'provisioning' }, message: 'Provisioning is already in progress.' });
       }
 
