@@ -189,6 +189,7 @@ export async function registerIsolatedDatabaseProvisioning(
             operation_ids=$4,updated_at=now() WHERE project_id=$1`,
           [request.params.id, providerProjectId, branchId, operationIds]
         );
+        row.operation_ids = operationIds;
       }
 
       const operationIds: string[] = Array.isArray(row.operation_ids) ? row.operation_ids : [];
