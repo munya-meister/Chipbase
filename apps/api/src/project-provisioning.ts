@@ -1,6 +1,7 @@
 import {randomBytes,createHash} from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import type pg from 'pg';
+import { closeProjectConnectionPools, getProjectConnectionPool } from './project-connection-manager.js';
 
 type Developer = { id: string } | null;
 type GetUser = (cookie?: string) => Promise<Developer>;
@@ -8,6 +9,7 @@ type GetUser = (cookie?: string) => Promise<Developer>;
 // Phase 04: one private PostgreSQL schema per developer project.
 // This does NOT create separate databases, credentials, storage or public data APIs.
 export async function registerProjectProvisioning(server: FastifyInstance, pool: pg.Pool | null, getUser: GetUser) {
+  server.addHook('onClose', async () => { await closeProjectConnectionPools(); });
   if (pool) {
     await pool.query(`CREATE TABLE IF NOT EXISTS project_databases (
       project_id uuid PRIMARY KEY REFERENCES developer_projects(id) ON DELETE CASCADE,
@@ -88,20 +90,30 @@ export async function registerProjectProvisioning(server: FastifyInstance, pool:
     try{
       const keyHash=createHash('sha256').update(auth.slice(7)).digest('hex');
       const authorized=await pool.query(
-        `SELECT d.schema_name FROM project_api_keys k
-         JOIN project_databases d ON d.project_id=k.project_id
+        `SELECT d.schema_name,i.status AS isolated_status,
+          i.connection_ciphertext,i.connection_iv,i.connection_tag
+         FROM project_api_keys k
+         LEFT JOIN project_databases d ON d.project_id=k.project_id
+         LEFT JOIN project_isolated_databases i ON i.project_id=k.project_id
          WHERE k.project_id=$1 AND k.key_hash=$2 AND k.revoked_at IS NULL
            AND 'read'=ANY(k.permissions) LIMIT 1`,[request.params.id,keyHash]);
       if(!authorized.rowCount)return reply.code(403).send({error:'API key not authorized for this project or permission'});
-      const schema=authorized.rows[0].schema_name as string;
+      const record=authorized.rows[0];
+      const isolatedReady=record.isolated_status==='ready' &&
+        record.connection_ciphertext && record.connection_iv && record.connection_tag;
+      const dataPool: pg.Pool = isolatedReady
+        ? await getProjectConnectionPool(request.params.id, record)
+        : pool;
+      const schema=isolatedReady ? 'public' : record.schema_name;
+      if(!schema)return reply.code(409).send({error:'Project database has not been provisioned'});
       // Schema comes from internal provisioning; table name is strictly validated.
-      const found=await pool.query(`SELECT 1 FROM information_schema.tables
+      const found=await dataPool.query(`SELECT 1 FROM information_schema.tables
         WHERE table_schema=$1 AND table_name=$2 AND table_type='BASE TABLE'`,[schema,request.params.table]);
       if(!found.rowCount)return reply.code(404).send({error:'Table not found'});
       const limit=request.query.limit||25;
-      const safeSchema='"'+schema.replace(/"/g,'""')+'"';
+      const safeSchema='"'+String(schema).replace(/"/g,'""')+'"';
       const safeTable='"'+request.params.table+'"';
-      const rows=await pool.query('SELECT * FROM '+safeSchema+'.'+safeTable+' LIMIT $1',[limit]);
+      const rows=await dataPool.query('SELECT * FROM '+safeSchema+'.'+safeTable+' LIMIT $1',[limit]);
       return {data:rows.rows,count:rows.rowCount,limit};
     }catch{
       return reply.code(503).send({error:'Unable to retrieve project data'});
