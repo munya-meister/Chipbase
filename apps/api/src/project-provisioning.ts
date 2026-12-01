@@ -177,20 +177,31 @@ export async function registerProjectProvisioning(server: FastifyInstance, pool:
   const quoted = (s:string) => '"'+s+'"';
   const resolveSchema = async(id:string,userId:string) => {
     if(!pool||!validId(id))return null;
-    const r=await pool.query(`SELECT d.schema_name FROM project_databases d
-      JOIN developer_projects p ON p.id=d.project_id
+    const r=await pool.query(`SELECT d.schema_name,i.status AS isolated_status,
+      i.connection_ciphertext,i.connection_iv,i.connection_tag
+      FROM developer_projects p
+      LEFT JOIN project_databases d ON d.project_id=p.id
+      LEFT JOIN project_isolated_databases i ON i.project_id=p.id
       WHERE p.id=$1 AND p.developer_id=$2`,[id,userId]);
-    return r.rows[0]?.schema_name as string|undefined;
+    if(!r.rowCount)return null;
+    const row=r.rows[0];
+    const isolatedReady=row.isolated_status==='ready'&&row.connection_ciphertext&&row.connection_iv&&row.connection_tag;
+    if(isolatedReady){
+      const projectPool=await getProjectConnectionPool(id,row);
+      return {schema:'public' as string,pool:projectPool};
+    }
+    if(!row.schema_name)return null;
+    return {schema:row.schema_name as string,pool};
   };
   const types:Record<string,string>={text:'text',integer:'integer',boolean:'boolean',numeric:'numeric',timestamp:'timestamptz',uuid:'uuid'};
   server.get<{Params:{id:string}}>('/api/developer/projects/:id/tables',async(request,reply)=>{
     try {
       const user=await getUser(request.headers.cookie);
       if(!user)return reply.code(401).send({error:'Not signed in'});
-      const schema=await resolveSchema(request.params.id,user.id);
-      if(!schema)return reply.code(404).send({error:'Provisioned project not found'});
-      const r=await pool!.query(`SELECT table_name,column_name,data_type,is_nullable,ordinal_position
-        FROM information_schema.columns WHERE table_schema=$1 ORDER BY table_name,ordinal_position`,[schema]);
+      const target=await resolveSchema(request.params.id,user.id);
+      if(!target)return reply.code(404).send({error:'Provisioned project not found'});
+      const r=await target.pool.query(`SELECT table_name,column_name,data_type,is_nullable,ordinal_position
+        FROM information_schema.columns WHERE table_schema=$1 ORDER BY table_name,ordinal_position`,[target.schema]);
       const grouped:Record<string,{name:string;columns:{name:string;type:string;nullable:boolean}[]}>=Object.create(null);
       for(const row of r.rows){
         if(!Object.hasOwn(grouped,row.table_name))grouped[row.table_name]={name:row.table_name,columns:[]};
@@ -208,12 +219,12 @@ export async function registerProjectProvisioning(server: FastifyInstance, pool:
     try {
       const user=await getUser(request.headers.cookie);
       if(!user)return reply.code(401).send({error:'Not signed in'});
-      const db=await resolveSchema(request.params.id,user.id);
-      if(!db)return reply.code(404).send({error:'Provisioned project not found'});
+      const target=await resolveSchema(request.params.id,user.id);
+      if(!target)return reply.code(404).send({error:'Provisioned project not found'});
       const {name,columns}=request.body;
       if(!identifier(name)||!columns.every(c=>identifier(c.name)&&types[c.type])||new Set(columns.map(c=>c.name)).size!==columns.length||columns.some(c=>c.name==='id'))return reply.code(400).send({error:'Invalid table or column names'});
       const defs=['"id" uuid PRIMARY KEY DEFAULT gen_random_uuid()',...columns.map(c=>quoted(c.name)+' '+types[c.type])];
-      await pool!.query('CREATE TABLE '+quoted(db)+'.'+quoted(name)+' ('+defs.join(',')+')');
+      await target.pool.query('CREATE TABLE '+quoted(target.schema)+'.'+quoted(name)+' ('+defs.join(',')+')');
       return reply.code(201).send({table:name});
     }catch(error){
       if(typeof error==='object'&&error!==null&&'code' in error&&error.code==='42P07')return reply.code(409).send({error:'Table already exists'});
@@ -225,13 +236,13 @@ export async function registerProjectProvisioning(server: FastifyInstance, pool:
     try{
       const user=await getUser(request.headers.cookie);
       if(!user)return reply.code(401).send({error:'Not signed in'});
-      const db=await resolveSchema(request.params.id,user.id);
-      if(!db)return reply.code(404).send({error:'Provisioned project not found'});
+      const target=await resolveSchema(request.params.id,user.id);
+      if(!target)return reply.code(404).send({error:'Provisioned project not found'});
       const name=request.params.table;
       if(!identifier(name))return reply.code(400).send({error:'Invalid table name'});
-      const exists=await pool!.query(`SELECT 1 FROM information_schema.tables WHERE table_schema=$1 AND table_name=$2 AND table_type='BASE TABLE'`,[db,name]);
+      const exists=await target.pool.query(`SELECT 1 FROM information_schema.tables WHERE table_schema=$1 AND table_name=$2 AND table_type='BASE TABLE'`,[target.schema,name]);
       if(!exists.rowCount)return reply.code(404).send({error:'Table not found'});
-      const result=await pool!.query('SELECT * FROM '+quoted(db)+'.'+quoted(name)+' LIMIT 100');
+      const result=await target.pool.query('SELECT * FROM '+quoted(target.schema)+'.'+quoted(name)+' LIMIT 100');
       return {rows:result.rows,limit:100};
     }catch{return reply.code(503).send({error:'Unable to retrieve rows'});}
   });
@@ -242,11 +253,11 @@ export async function registerProjectProvisioning(server: FastifyInstance, pool:
       const user = await getUser(request.headers.cookie);
       if (!user) return reply.code(401).send({error:'Not signed in'});
       if (!validId(request.params.id)) return reply.code(400).send({error:'Invalid project ID'});
-      const schema = await resolveSchema(request.params.id, user.id);
-      if (!schema) return reply.code(404).send({error:'Provisioned project not found'});
-      const result = await pool!.query(
+      const target = await resolveSchema(request.params.id, user.id);
+      if (!target) return reply.code(404).send({error:'Provisioned project not found'});
+      const result = await target.pool.query(
         'SELECT table_name FROM information_schema.tables WHERE table_schema=$1 AND table_type=$2 ORDER BY table_name',
-        [schema, 'BASE TABLE']);
+        [target.schema, 'BASE TABLE']);
       return {
         project_id: request.params.id,
         status: 'private_preview',
@@ -262,12 +273,12 @@ export async function registerProjectProvisioning(server: FastifyInstance, pool:
 
   // v0.8.0: developer-only CRUD. No public data API or cross-project access.
   const getTable=async(id:string,table:string,userId:string)=>{
-    const schema=await resolveSchema(id,userId);
-    if(!schema||!identifier(table))return null;
-    const r=await pool!.query(`SELECT column_name,data_type FROM information_schema.columns
-      WHERE table_schema=$1 AND table_name=$2 ORDER BY ordinal_position`,[schema,table]);
+    const target=await resolveSchema(id,userId);
+    if(!target||!identifier(table))return null;
+    const r=await target.pool.query(`SELECT column_name,data_type FROM information_schema.columns
+      WHERE table_schema=$1 AND table_name=$2 ORDER BY ordinal_position`,[target.schema,table]);
     if(!r.rows.length||!r.rows.some(c=>c.column_name==='id'&&c.data_type==='uuid'))return null;
-    return {schema,columns:r.rows as {column_name:string;data_type:string}[]};
+    return {schema:target.schema,pool:target.pool,columns:r.rows as {column_name:string;data_type:string}[]};
   };
   const editableTypes=new Set(['text','integer','boolean','numeric','timestamp with time zone','uuid']);
   const validValue=(value:unknown,type:string)=>{
@@ -295,7 +306,426 @@ export async function registerProjectProvisioning(server: FastifyInstance, pool:
       const values=request.body.values;
       if(!checkValues(values,t.columns))return reply.code(400).send({error:'Invalid columns or values'});
       const keys=Object.keys(values);
-      const result=await pool!.query('INSERT INTO '+quoted(t.schema)+'.'+quoted(request.params.table)+' ('+keys.map(quoted).join(',')+') VALUES ('+keys.map((_,i)=>'$'+(i+1)).join(',')+') RETURNING *',keys.map(k=>values[k]));
+      const result=await t.pool.query('INSERT INTO '+quoted(t.schema)+'.'+quoted(request.params.table)+' ('+keys.map(quoted).join(',')+') VALUES ('+keys.map((_,i)=>'
+      return reply.code(201).send({row:result.rows[0]});
+    }catch{return reply.code(400).send({error:'Unable to insert record; check column types and required values'});}
+  });
+  server.patch<{Params:{id:string;table:string;rowId:string};Body:{values:Record<string,unknown>}}>('/api/developer/projects/:id/tables/:table/rows/:rowId',{schema:mutationSchema},async(request,reply)=>{
+    try{
+      const user=await getUser(request.headers.cookie);if(!user)return reply.code(401).send({error:'Not signed in'});
+      const t=await getTable(request.params.id,request.params.table,user.id);
+      if(!t)return reply.code(404).send({error:'Table not found'});
+      if(!validId(request.params.rowId)||!checkValues(request.body.values,t.columns))return reply.code(400).send({error:'Invalid record or values'});
+      const keys=Object.keys(request.body.values);
+      const result=await t.pool.query('UPDATE '+quoted(t.schema)+'.'+quoted(request.params.table)+' SET '+keys.map((k,i)=>quoted(k)+'=
+      if(!result.rowCount)return reply.code(404).send({error:'Record not found'});
+      return {row:result.rows[0]};
+    }catch{return reply.code(400).send({error:'Unable to update record; check values'});}
+  });
+  server.delete<{Params:{id:string;table:string;rowId:string}}>('/api/developer/projects/:id/tables/:table/rows/:rowId',async(request,reply)=>{
+    try{
+      const user=await getUser(request.headers.cookie);if(!user)return reply.code(401).send({error:'Not signed in'});
+      const t=await getTable(request.params.id,request.params.table,user.id);
+      if(!t)return reply.code(404).send({error:'Table not found'});
+      if(!validId(request.params.rowId))return reply.code(400).send({error:'Invalid record ID'});
+      const result=await t.pool.query('DELETE FROM '+quoted(t.schema)+'.'+quoted(request.params.table)+' WHERE "id"=$1 RETURNING id',[request.params.rowId]);
+      if(!result.rowCount)return reply.code(404).send({error:'Record not found'});
+      return {deleted:true};
+    }catch{return reply.code(503).send({error:'Unable to delete record'});}
+  });
+
+  // Server-to-server Data API mutations. API keys must have 'write' permission.
+  const writeTable=async(id:string,table:string,auth:string|undefined)=>{
+    if(!pool||!validId(id)||!identifier(table)||!auth||!/^Bearer cb_live_[A-Za-z0-9_-]{43}$/.test(auth))return null;
+    const hash=createHash('sha256').update(auth.slice(7)).digest('hex');
+    const access=await pool.query(`SELECT d.schema_name,i.status AS isolated_status,
+      i.connection_ciphertext,i.connection_iv,i.connection_tag FROM project_api_keys k
+      LEFT JOIN project_databases d ON d.project_id=k.project_id
+      LEFT JOIN project_isolated_databases i ON i.project_id=k.project_id
+      WHERE k.project_id=$1 AND k.key_hash=$2 AND k.revoked_at IS NULL
+        AND 'write'=ANY(k.permissions) LIMIT 1`,[id,hash]);
+    if(!access.rowCount)return null;
+    const row=access.rows[0];
+    const isolatedReady=row.isolated_status==='ready'&&row.connection_ciphertext&&row.connection_iv&&row.connection_tag;
+    const targetPool:pg.Pool=isolatedReady?await getProjectConnectionPool(id,row):pool;
+    const schema=isolatedReady?'public':row.schema_name as string|undefined;
+    if(!schema)return null;
+    const columns=await targetPool.query(`SELECT column_name,data_type FROM information_schema.columns
+      WHERE table_schema=$1 AND table_name=$2 ORDER BY ordinal_position`,[schema,table]);
+    if(!columns.rows.some(c=>c.column_name==='id'&&c.data_type==='uuid'))return null;
+    return {schema,pool:targetPool,columns:columns.rows as {column_name:string;data_type:string}[]};
+  };
+  server.post<{Params:{id:string;table:string};Body:{values:Record<string,unknown>}}>('/api/data/:id/:table',{schema:mutationSchema},async(request,reply)=>{
+    reply.header('Cache-Control','no-store');
+    try{
+      const t=await writeTable(request.params.id,request.params.table,request.headers.authorization);
+      if(!t)return reply.code(403).send({error:'Write access denied or table unavailable'});
+      const values=request.body.values;
+      if(!checkValues(values,t.columns))return reply.code(400).send({error:'Invalid columns or values'});
+      const keys=Object.keys(values);
+      const placeholders=keys.map((_,i)=>'$'+(i+1)).join(',');
+      const sql='INSERT INTO '+quoted(t.schema)+'.'+quoted(request.params.table)+' ('+keys.map(quoted).join(',')+') VALUES ('+placeholders+') RETURNING *';
+      const result=await t.pool.query(sql,keys.map(k=>values[k]));
+      return reply.code(201).send({row:result.rows[0]});
+    }catch{return reply.code(400).send({error:'Unable to insert record'});}
+  });
+  server.patch<{Params:{id:string;table:string;rowId:string};Body:{values:Record<string,unknown>}}>('/api/data/:id/:table/:rowId',{schema:mutationSchema},async(request,reply)=>{
+    reply.header('Cache-Control','no-store');
+    if(!validId(request.params.rowId))return reply.code(400).send({error:'Invalid record ID'});
+    try{
+      const t=await writeTable(request.params.id,request.params.table,request.headers.authorization);
+      if(!t)return reply.code(403).send({error:'Write access denied or table unavailable'});
+      const values=request.body.values;
+      if(!checkValues(values,t.columns))return reply.code(400).send({error:'Invalid columns or values'});
+      const keys=Object.keys(values);
+      const setters=keys.map((k,i)=>quoted(k)+'=$'+(i+1)).join(',');
+      const sql='UPDATE '+quoted(t.schema)+'.'+quoted(request.params.table)+' SET '+setters+' WHERE "id"=$'+(keys.length+1)+' RETURNING *';
+      const result=await t.pool.query(sql,[...keys.map(k=>values[k]),request.params.rowId]);
+      if(!result.rowCount)return reply.code(404).send({error:'Record not found'});
+      return {row:result.rows[0]};
+    }catch{return reply.code(400).send({error:'Unable to update record'});}
+  });
+  server.delete<{Params:{id:string;table:string;rowId:string}}>('/api/data/:id/:table/:rowId',async(request,reply)=>{
+    reply.header('Cache-Control','no-store');
+    if(!validId(request.params.rowId))return reply.code(400).send({error:'Invalid record ID'});
+    try{
+      const t=await writeTable(request.params.id,request.params.table,request.headers.authorization);
+      if(!t)return reply.code(403).send({error:'Write access denied or table unavailable'});
+      const sql='DELETE FROM '+quoted(t.schema)+'.'+quoted(request.params.table)+' WHERE "id"=$1 RETURNING id';
+      const result=await t.pool.query(sql,[request.params.rowId]);
+      if(!result.rowCount)return reply.code(404).send({error:'Record not found'});
+      return {deleted:true};
+    }catch{return reply.code(503).send({error:'Unable to delete record'});}
+  });
+
+}
++(i+1)).join(',')+') RETURNING *',keys.map(k=>values[k]));
+      return reply.code(201).send({row:result.rows[0]});
+    }catch{return reply.code(400).send({error:'Unable to insert record; check column types and required values'});}
+  });
+  server.patch<{Params:{id:string;table:string;rowId:string};Body:{values:Record<string,unknown>}}>('/api/developer/projects/:id/tables/:table/rows/:rowId',{schema:mutationSchema},async(request,reply)=>{
+    try{
+      const user=await getUser(request.headers.cookie);if(!user)return reply.code(401).send({error:'Not signed in'});
+      const t=await getTable(request.params.id,request.params.table,user.id);
+      if(!t)return reply.code(404).send({error:'Table not found'});
+      if(!validId(request.params.rowId)||!checkValues(request.body.values,t.columns))return reply.code(400).send({error:'Invalid record or values'});
+      const keys=Object.keys(request.body.values);
+      const result=await pool!.query('UPDATE '+quoted(t.schema)+'.'+quoted(request.params.table)+' SET '+keys.map((k,i)=>quoted(k)+'=$'+(i+1)).join(',')+' WHERE "id"=$'+(keys.length+1)+' RETURNING *',[...keys.map(k=>request.body.values[k]),request.params.rowId]);
+      if(!result.rowCount)return reply.code(404).send({error:'Record not found'});
+      return {row:result.rows[0]};
+    }catch{return reply.code(400).send({error:'Unable to update record; check values'});}
+  });
+  server.delete<{Params:{id:string;table:string;rowId:string}}>('/api/developer/projects/:id/tables/:table/rows/:rowId',async(request,reply)=>{
+    try{
+      const user=await getUser(request.headers.cookie);if(!user)return reply.code(401).send({error:'Not signed in'});
+      const t=await getTable(request.params.id,request.params.table,user.id);
+      if(!t)return reply.code(404).send({error:'Table not found'});
+      if(!validId(request.params.rowId))return reply.code(400).send({error:'Invalid record ID'});
+      const result=await pool!.query('DELETE FROM '+quoted(t.schema)+'.'+quoted(request.params.table)+' WHERE "id"=$1 RETURNING id',[request.params.rowId]);
+      if(!result.rowCount)return reply.code(404).send({error:'Record not found'});
+      return {deleted:true};
+    }catch{return reply.code(503).send({error:'Unable to delete record'});}
+  });
+
+  // Server-to-server Data API mutations. API keys must have 'write' permission.
+  const writeTable=async(id:string,table:string,auth:string|undefined)=>{
+    if(!pool||!validId(id)||!identifier(table)||!auth||!/^Bearer cb_live_[A-Za-z0-9_-]{43}$/.test(auth))return null;
+    const hash=createHash('sha256').update(auth.slice(7)).digest('hex');
+    const access=await pool.query(`SELECT d.schema_name FROM project_api_keys k
+      JOIN project_databases d ON d.project_id=k.project_id
+      WHERE k.project_id=$1 AND k.key_hash=$2 AND k.revoked_at IS NULL
+        AND 'write'=ANY(k.permissions) LIMIT 1`,[id,hash]);
+    if(!access.rowCount)return null;
+    const schema=access.rows[0].schema_name as string;
+    const columns=await pool.query(`SELECT column_name,data_type FROM information_schema.columns
+      WHERE table_schema=$1 AND table_name=$2 ORDER BY ordinal_position`,[schema,table]);
+    if(!columns.rows.some(c=>c.column_name==='id'&&c.data_type==='uuid'))return null;
+    return {schema,columns:columns.rows as {column_name:string;data_type:string}[]};
+  };
+  server.post<{Params:{id:string;table:string};Body:{values:Record<string,unknown>}}>('/api/data/:id/:table',{schema:mutationSchema},async(request,reply)=>{
+    reply.header('Cache-Control','no-store');
+    try{
+      const t=await writeTable(request.params.id,request.params.table,request.headers.authorization);
+      if(!t)return reply.code(403).send({error:'Write access denied or table unavailable'});
+      const values=request.body.values;
+      if(!checkValues(values,t.columns))return reply.code(400).send({error:'Invalid columns or values'});
+      const keys=Object.keys(values);
+      const placeholders=keys.map((_,i)=>'$'+(i+1)).join(',');
+      const sql='INSERT INTO '+quoted(t.schema)+'.'+quoted(request.params.table)+' ('+keys.map(quoted).join(',')+') VALUES ('+placeholders+') RETURNING *';
+      const result=await pool!.query(sql,keys.map(k=>values[k]));
+      return reply.code(201).send({row:result.rows[0]});
+    }catch{return reply.code(400).send({error:'Unable to insert record'});}
+  });
+  server.patch<{Params:{id:string;table:string;rowId:string};Body:{values:Record<string,unknown>}}>('/api/data/:id/:table/:rowId',{schema:mutationSchema},async(request,reply)=>{
+    reply.header('Cache-Control','no-store');
+    if(!validId(request.params.rowId))return reply.code(400).send({error:'Invalid record ID'});
+    try{
+      const t=await writeTable(request.params.id,request.params.table,request.headers.authorization);
+      if(!t)return reply.code(403).send({error:'Write access denied or table unavailable'});
+      const values=request.body.values;
+      if(!checkValues(values,t.columns))return reply.code(400).send({error:'Invalid columns or values'});
+      const keys=Object.keys(values);
+      const setters=keys.map((k,i)=>quoted(k)+'=$'+(i+1)).join(',');
+      const sql='UPDATE '+quoted(t.schema)+'.'+quoted(request.params.table)+' SET '+setters+' WHERE "id"=$'+(keys.length+1)+' RETURNING *';
+      const result=await pool!.query(sql,[...keys.map(k=>values[k]),request.params.rowId]);
+      if(!result.rowCount)return reply.code(404).send({error:'Record not found'});
+      return {row:result.rows[0]};
+    }catch{return reply.code(400).send({error:'Unable to update record'});}
+  });
+  server.delete<{Params:{id:string;table:string;rowId:string}}>('/api/data/:id/:table/:rowId',async(request,reply)=>{
+    reply.header('Cache-Control','no-store');
+    if(!validId(request.params.rowId))return reply.code(400).send({error:'Invalid record ID'});
+    try{
+      const t=await writeTable(request.params.id,request.params.table,request.headers.authorization);
+      if(!t)return reply.code(403).send({error:'Write access denied or table unavailable'});
+      const sql='DELETE FROM '+quoted(t.schema)+'.'+quoted(request.params.table)+' WHERE "id"=$1 RETURNING id';
+      const result=await pool!.query(sql,[request.params.rowId]);
+      if(!result.rowCount)return reply.code(404).send({error:'Record not found'});
+      return {deleted:true};
+    }catch{return reply.code(503).send({error:'Unable to delete record'});}
+  });
+
+}
++(i+1)).join(',')+' WHERE "id"=
+      if(!result.rowCount)return reply.code(404).send({error:'Record not found'});
+      return {row:result.rows[0]};
+    }catch{return reply.code(400).send({error:'Unable to update record; check values'});}
+  });
+  server.delete<{Params:{id:string;table:string;rowId:string}}>('/api/developer/projects/:id/tables/:table/rows/:rowId',async(request,reply)=>{
+    try{
+      const user=await getUser(request.headers.cookie);if(!user)return reply.code(401).send({error:'Not signed in'});
+      const t=await getTable(request.params.id,request.params.table,user.id);
+      if(!t)return reply.code(404).send({error:'Table not found'});
+      if(!validId(request.params.rowId))return reply.code(400).send({error:'Invalid record ID'});
+      const result=await pool!.query('DELETE FROM '+quoted(t.schema)+'.'+quoted(request.params.table)+' WHERE "id"=$1 RETURNING id',[request.params.rowId]);
+      if(!result.rowCount)return reply.code(404).send({error:'Record not found'});
+      return {deleted:true};
+    }catch{return reply.code(503).send({error:'Unable to delete record'});}
+  });
+
+  // Server-to-server Data API mutations. API keys must have 'write' permission.
+  const writeTable=async(id:string,table:string,auth:string|undefined)=>{
+    if(!pool||!validId(id)||!identifier(table)||!auth||!/^Bearer cb_live_[A-Za-z0-9_-]{43}$/.test(auth))return null;
+    const hash=createHash('sha256').update(auth.slice(7)).digest('hex');
+    const access=await pool.query(`SELECT d.schema_name FROM project_api_keys k
+      JOIN project_databases d ON d.project_id=k.project_id
+      WHERE k.project_id=$1 AND k.key_hash=$2 AND k.revoked_at IS NULL
+        AND 'write'=ANY(k.permissions) LIMIT 1`,[id,hash]);
+    if(!access.rowCount)return null;
+    const schema=access.rows[0].schema_name as string;
+    const columns=await pool.query(`SELECT column_name,data_type FROM information_schema.columns
+      WHERE table_schema=$1 AND table_name=$2 ORDER BY ordinal_position`,[schema,table]);
+    if(!columns.rows.some(c=>c.column_name==='id'&&c.data_type==='uuid'))return null;
+    return {schema,columns:columns.rows as {column_name:string;data_type:string}[]};
+  };
+  server.post<{Params:{id:string;table:string};Body:{values:Record<string,unknown>}}>('/api/data/:id/:table',{schema:mutationSchema},async(request,reply)=>{
+    reply.header('Cache-Control','no-store');
+    try{
+      const t=await writeTable(request.params.id,request.params.table,request.headers.authorization);
+      if(!t)return reply.code(403).send({error:'Write access denied or table unavailable'});
+      const values=request.body.values;
+      if(!checkValues(values,t.columns))return reply.code(400).send({error:'Invalid columns or values'});
+      const keys=Object.keys(values);
+      const placeholders=keys.map((_,i)=>'$'+(i+1)).join(',');
+      const sql='INSERT INTO '+quoted(t.schema)+'.'+quoted(request.params.table)+' ('+keys.map(quoted).join(',')+') VALUES ('+placeholders+') RETURNING *';
+      const result=await pool!.query(sql,keys.map(k=>values[k]));
+      return reply.code(201).send({row:result.rows[0]});
+    }catch{return reply.code(400).send({error:'Unable to insert record'});}
+  });
+  server.patch<{Params:{id:string;table:string;rowId:string};Body:{values:Record<string,unknown>}}>('/api/data/:id/:table/:rowId',{schema:mutationSchema},async(request,reply)=>{
+    reply.header('Cache-Control','no-store');
+    if(!validId(request.params.rowId))return reply.code(400).send({error:'Invalid record ID'});
+    try{
+      const t=await writeTable(request.params.id,request.params.table,request.headers.authorization);
+      if(!t)return reply.code(403).send({error:'Write access denied or table unavailable'});
+      const values=request.body.values;
+      if(!checkValues(values,t.columns))return reply.code(400).send({error:'Invalid columns or values'});
+      const keys=Object.keys(values);
+      const setters=keys.map((k,i)=>quoted(k)+'=$'+(i+1)).join(',');
+      const sql='UPDATE '+quoted(t.schema)+'.'+quoted(request.params.table)+' SET '+setters+' WHERE "id"=$'+(keys.length+1)+' RETURNING *';
+      const result=await pool!.query(sql,[...keys.map(k=>values[k]),request.params.rowId]);
+      if(!result.rowCount)return reply.code(404).send({error:'Record not found'});
+      return {row:result.rows[0]};
+    }catch{return reply.code(400).send({error:'Unable to update record'});}
+  });
+  server.delete<{Params:{id:string;table:string;rowId:string}}>('/api/data/:id/:table/:rowId',async(request,reply)=>{
+    reply.header('Cache-Control','no-store');
+    if(!validId(request.params.rowId))return reply.code(400).send({error:'Invalid record ID'});
+    try{
+      const t=await writeTable(request.params.id,request.params.table,request.headers.authorization);
+      if(!t)return reply.code(403).send({error:'Write access denied or table unavailable'});
+      const sql='DELETE FROM '+quoted(t.schema)+'.'+quoted(request.params.table)+' WHERE "id"=$1 RETURNING id';
+      const result=await pool!.query(sql,[request.params.rowId]);
+      if(!result.rowCount)return reply.code(404).send({error:'Record not found'});
+      return {deleted:true};
+    }catch{return reply.code(503).send({error:'Unable to delete record'});}
+  });
+
+}
++(i+1)).join(',')+') RETURNING *',keys.map(k=>values[k]));
+      return reply.code(201).send({row:result.rows[0]});
+    }catch{return reply.code(400).send({error:'Unable to insert record; check column types and required values'});}
+  });
+  server.patch<{Params:{id:string;table:string;rowId:string};Body:{values:Record<string,unknown>}}>('/api/developer/projects/:id/tables/:table/rows/:rowId',{schema:mutationSchema},async(request,reply)=>{
+    try{
+      const user=await getUser(request.headers.cookie);if(!user)return reply.code(401).send({error:'Not signed in'});
+      const t=await getTable(request.params.id,request.params.table,user.id);
+      if(!t)return reply.code(404).send({error:'Table not found'});
+      if(!validId(request.params.rowId)||!checkValues(request.body.values,t.columns))return reply.code(400).send({error:'Invalid record or values'});
+      const keys=Object.keys(request.body.values);
+      const result=await pool!.query('UPDATE '+quoted(t.schema)+'.'+quoted(request.params.table)+' SET '+keys.map((k,i)=>quoted(k)+'=$'+(i+1)).join(',')+' WHERE "id"=$'+(keys.length+1)+' RETURNING *',[...keys.map(k=>request.body.values[k]),request.params.rowId]);
+      if(!result.rowCount)return reply.code(404).send({error:'Record not found'});
+      return {row:result.rows[0]};
+    }catch{return reply.code(400).send({error:'Unable to update record; check values'});}
+  });
+  server.delete<{Params:{id:string;table:string;rowId:string}}>('/api/developer/projects/:id/tables/:table/rows/:rowId',async(request,reply)=>{
+    try{
+      const user=await getUser(request.headers.cookie);if(!user)return reply.code(401).send({error:'Not signed in'});
+      const t=await getTable(request.params.id,request.params.table,user.id);
+      if(!t)return reply.code(404).send({error:'Table not found'});
+      if(!validId(request.params.rowId))return reply.code(400).send({error:'Invalid record ID'});
+      const result=await pool!.query('DELETE FROM '+quoted(t.schema)+'.'+quoted(request.params.table)+' WHERE "id"=$1 RETURNING id',[request.params.rowId]);
+      if(!result.rowCount)return reply.code(404).send({error:'Record not found'});
+      return {deleted:true};
+    }catch{return reply.code(503).send({error:'Unable to delete record'});}
+  });
+
+  // Server-to-server Data API mutations. API keys must have 'write' permission.
+  const writeTable=async(id:string,table:string,auth:string|undefined)=>{
+    if(!pool||!validId(id)||!identifier(table)||!auth||!/^Bearer cb_live_[A-Za-z0-9_-]{43}$/.test(auth))return null;
+    const hash=createHash('sha256').update(auth.slice(7)).digest('hex');
+    const access=await pool.query(`SELECT d.schema_name FROM project_api_keys k
+      JOIN project_databases d ON d.project_id=k.project_id
+      WHERE k.project_id=$1 AND k.key_hash=$2 AND k.revoked_at IS NULL
+        AND 'write'=ANY(k.permissions) LIMIT 1`,[id,hash]);
+    if(!access.rowCount)return null;
+    const schema=access.rows[0].schema_name as string;
+    const columns=await pool.query(`SELECT column_name,data_type FROM information_schema.columns
+      WHERE table_schema=$1 AND table_name=$2 ORDER BY ordinal_position`,[schema,table]);
+    if(!columns.rows.some(c=>c.column_name==='id'&&c.data_type==='uuid'))return null;
+    return {schema,columns:columns.rows as {column_name:string;data_type:string}[]};
+  };
+  server.post<{Params:{id:string;table:string};Body:{values:Record<string,unknown>}}>('/api/data/:id/:table',{schema:mutationSchema},async(request,reply)=>{
+    reply.header('Cache-Control','no-store');
+    try{
+      const t=await writeTable(request.params.id,request.params.table,request.headers.authorization);
+      if(!t)return reply.code(403).send({error:'Write access denied or table unavailable'});
+      const values=request.body.values;
+      if(!checkValues(values,t.columns))return reply.code(400).send({error:'Invalid columns or values'});
+      const keys=Object.keys(values);
+      const placeholders=keys.map((_,i)=>'$'+(i+1)).join(',');
+      const sql='INSERT INTO '+quoted(t.schema)+'.'+quoted(request.params.table)+' ('+keys.map(quoted).join(',')+') VALUES ('+placeholders+') RETURNING *';
+      const result=await pool!.query(sql,keys.map(k=>values[k]));
+      return reply.code(201).send({row:result.rows[0]});
+    }catch{return reply.code(400).send({error:'Unable to insert record'});}
+  });
+  server.patch<{Params:{id:string;table:string;rowId:string};Body:{values:Record<string,unknown>}}>('/api/data/:id/:table/:rowId',{schema:mutationSchema},async(request,reply)=>{
+    reply.header('Cache-Control','no-store');
+    if(!validId(request.params.rowId))return reply.code(400).send({error:'Invalid record ID'});
+    try{
+      const t=await writeTable(request.params.id,request.params.table,request.headers.authorization);
+      if(!t)return reply.code(403).send({error:'Write access denied or table unavailable'});
+      const values=request.body.values;
+      if(!checkValues(values,t.columns))return reply.code(400).send({error:'Invalid columns or values'});
+      const keys=Object.keys(values);
+      const setters=keys.map((k,i)=>quoted(k)+'=$'+(i+1)).join(',');
+      const sql='UPDATE '+quoted(t.schema)+'.'+quoted(request.params.table)+' SET '+setters+' WHERE "id"=$'+(keys.length+1)+' RETURNING *';
+      const result=await pool!.query(sql,[...keys.map(k=>values[k]),request.params.rowId]);
+      if(!result.rowCount)return reply.code(404).send({error:'Record not found'});
+      return {row:result.rows[0]};
+    }catch{return reply.code(400).send({error:'Unable to update record'});}
+  });
+  server.delete<{Params:{id:string;table:string;rowId:string}}>('/api/data/:id/:table/:rowId',async(request,reply)=>{
+    reply.header('Cache-Control','no-store');
+    if(!validId(request.params.rowId))return reply.code(400).send({error:'Invalid record ID'});
+    try{
+      const t=await writeTable(request.params.id,request.params.table,request.headers.authorization);
+      if(!t)return reply.code(403).send({error:'Write access denied or table unavailable'});
+      const sql='DELETE FROM '+quoted(t.schema)+'.'+quoted(request.params.table)+' WHERE "id"=$1 RETURNING id';
+      const result=await pool!.query(sql,[request.params.rowId]);
+      if(!result.rowCount)return reply.code(404).send({error:'Record not found'});
+      return {deleted:true};
+    }catch{return reply.code(503).send({error:'Unable to delete record'});}
+  });
+
+}
++(keys.length+1)+' RETURNING *',[...keys.map(k=>request.body.values[k]),request.params.rowId]);
+      if(!result.rowCount)return reply.code(404).send({error:'Record not found'});
+      return {row:result.rows[0]};
+    }catch{return reply.code(400).send({error:'Unable to update record; check values'});}
+  });
+  server.delete<{Params:{id:string;table:string;rowId:string}}>('/api/developer/projects/:id/tables/:table/rows/:rowId',async(request,reply)=>{
+    try{
+      const user=await getUser(request.headers.cookie);if(!user)return reply.code(401).send({error:'Not signed in'});
+      const t=await getTable(request.params.id,request.params.table,user.id);
+      if(!t)return reply.code(404).send({error:'Table not found'});
+      if(!validId(request.params.rowId))return reply.code(400).send({error:'Invalid record ID'});
+      const result=await pool!.query('DELETE FROM '+quoted(t.schema)+'.'+quoted(request.params.table)+' WHERE "id"=$1 RETURNING id',[request.params.rowId]);
+      if(!result.rowCount)return reply.code(404).send({error:'Record not found'});
+      return {deleted:true};
+    }catch{return reply.code(503).send({error:'Unable to delete record'});}
+  });
+
+  // Server-to-server Data API mutations. API keys must have 'write' permission.
+  const writeTable=async(id:string,table:string,auth:string|undefined)=>{
+    if(!pool||!validId(id)||!identifier(table)||!auth||!/^Bearer cb_live_[A-Za-z0-9_-]{43}$/.test(auth))return null;
+    const hash=createHash('sha256').update(auth.slice(7)).digest('hex');
+    const access=await pool.query(`SELECT d.schema_name FROM project_api_keys k
+      JOIN project_databases d ON d.project_id=k.project_id
+      WHERE k.project_id=$1 AND k.key_hash=$2 AND k.revoked_at IS NULL
+        AND 'write'=ANY(k.permissions) LIMIT 1`,[id,hash]);
+    if(!access.rowCount)return null;
+    const schema=access.rows[0].schema_name as string;
+    const columns=await pool.query(`SELECT column_name,data_type FROM information_schema.columns
+      WHERE table_schema=$1 AND table_name=$2 ORDER BY ordinal_position`,[schema,table]);
+    if(!columns.rows.some(c=>c.column_name==='id'&&c.data_type==='uuid'))return null;
+    return {schema,columns:columns.rows as {column_name:string;data_type:string}[]};
+  };
+  server.post<{Params:{id:string;table:string};Body:{values:Record<string,unknown>}}>('/api/data/:id/:table',{schema:mutationSchema},async(request,reply)=>{
+    reply.header('Cache-Control','no-store');
+    try{
+      const t=await writeTable(request.params.id,request.params.table,request.headers.authorization);
+      if(!t)return reply.code(403).send({error:'Write access denied or table unavailable'});
+      const values=request.body.values;
+      if(!checkValues(values,t.columns))return reply.code(400).send({error:'Invalid columns or values'});
+      const keys=Object.keys(values);
+      const placeholders=keys.map((_,i)=>'$'+(i+1)).join(',');
+      const sql='INSERT INTO '+quoted(t.schema)+'.'+quoted(request.params.table)+' ('+keys.map(quoted).join(',')+') VALUES ('+placeholders+') RETURNING *';
+      const result=await pool!.query(sql,keys.map(k=>values[k]));
+      return reply.code(201).send({row:result.rows[0]});
+    }catch{return reply.code(400).send({error:'Unable to insert record'});}
+  });
+  server.patch<{Params:{id:string;table:string;rowId:string};Body:{values:Record<string,unknown>}}>('/api/data/:id/:table/:rowId',{schema:mutationSchema},async(request,reply)=>{
+    reply.header('Cache-Control','no-store');
+    if(!validId(request.params.rowId))return reply.code(400).send({error:'Invalid record ID'});
+    try{
+      const t=await writeTable(request.params.id,request.params.table,request.headers.authorization);
+      if(!t)return reply.code(403).send({error:'Write access denied or table unavailable'});
+      const values=request.body.values;
+      if(!checkValues(values,t.columns))return reply.code(400).send({error:'Invalid columns or values'});
+      const keys=Object.keys(values);
+      const setters=keys.map((k,i)=>quoted(k)+'=$'+(i+1)).join(',');
+      const sql='UPDATE '+quoted(t.schema)+'.'+quoted(request.params.table)+' SET '+setters+' WHERE "id"=$'+(keys.length+1)+' RETURNING *';
+      const result=await pool!.query(sql,[...keys.map(k=>values[k]),request.params.rowId]);
+      if(!result.rowCount)return reply.code(404).send({error:'Record not found'});
+      return {row:result.rows[0]};
+    }catch{return reply.code(400).send({error:'Unable to update record'});}
+  });
+  server.delete<{Params:{id:string;table:string;rowId:string}}>('/api/data/:id/:table/:rowId',async(request,reply)=>{
+    reply.header('Cache-Control','no-store');
+    if(!validId(request.params.rowId))return reply.code(400).send({error:'Invalid record ID'});
+    try{
+      const t=await writeTable(request.params.id,request.params.table,request.headers.authorization);
+      if(!t)return reply.code(403).send({error:'Write access denied or table unavailable'});
+      const sql='DELETE FROM '+quoted(t.schema)+'.'+quoted(request.params.table)+' WHERE "id"=$1 RETURNING id';
+      const result=await pool!.query(sql,[request.params.rowId]);
+      if(!result.rowCount)return reply.code(404).send({error:'Record not found'});
+      return {deleted:true};
+    }catch{return reply.code(503).send({error:'Unable to delete record'});}
+  });
+
+}
++(i+1)).join(',')+') RETURNING *',keys.map(k=>values[k]));
       return reply.code(201).send({row:result.rows[0]});
     }catch{return reply.code(400).send({error:'Unable to insert record; check column types and required values'});}
   });
